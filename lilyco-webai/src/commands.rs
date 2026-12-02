@@ -237,3 +237,96 @@ fn run_status(app: &Status, ctx: &Context) -> Result<Value, AppError> {
     ctx.done(out.clone(), start.elapsed().as_millis() as u64);
     Ok(out)
 }
+
+/// 向指定网页 AI 发一条消息（T1）
+#[derive(App)]
+#[app(
+    name = "ask",
+    run = "run_ask",
+    safety = "t1",
+    about = "Send one prompt to a logged-in web AI (doubao / qianwen / kimi / zcode) through the CDP browser and print the final reply. Safety T1: drives a real logged-in session."
+)]
+pub struct Ask {
+    #[arg(about = "Prompt text to send")]
+    prompt: String,
+    #[arg(about = "doubao / qianwen / kimi / zcode (aliases: 豆包, qwen, 千问, zai)", default = "doubao")]
+    provider: String,
+    #[arg(about = "Explicit CDP endpoint (empty auto-detects ego-lite/9229)", default = "")]
+    cdp: String,
+}
+
+fn run_ask(app: &Ask, ctx: &Context) -> Result<Value, AppError> {
+    let start = Instant::now();
+    let list = crate::sites::load()?;
+    let site = crate::sites::get(&list, &app.provider)?;
+    let out = crate::chat::ask_site(&site, &app.prompt, &app.cdp)?;
+    ctx.log(
+        LogLevel::Info,
+        format!(
+            "{} 回复 {} 字（{}ms）",
+            site.id,
+            out["text"].as_str().map(str::chars).map(|c| c.count()).unwrap_or(0),
+            out["elapsed_ms"]
+        ),
+    );
+    ctx.done(out.clone(), start.elapsed().as_millis() as u64);
+    Ok(out)
+}
+
+/// 现场探测选择器（T0）
+#[derive(App)]
+#[app(
+    name = "probe",
+    run = "run_probe",
+    safety = "t0",
+    about = "Inspect the live page of a provider and print candidate CSS selectors for the composer, send button and reply container, so they can be written into ~/.config/lwebai/sites.toml after a site redesign. Read-only (safety T0)."
+)]
+pub struct Probe {
+    #[arg(about = "doubao / qianwen / kimi / zcode", default = "doubao")]
+    provider: String,
+    #[arg(about = "Explicit CDP endpoint", default = "")]
+    cdp: String,
+}
+
+fn run_probe(app: &Probe, ctx: &Context) -> Result<Value, AppError> {
+    let start = Instant::now();
+    let list = crate::sites::load()?;
+    let site = crate::sites::get(&list, &app.provider)?;
+    let out = crate::chat::probe_site(&site, &app.cdp)?;
+    ctx.done(out.clone(), start.elapsed().as_millis() as u64);
+    Ok(out)
+}
+
+/// 对外 OpenAI 兼容端点（T1）
+#[cfg(feature = "server")]
+#[derive(App)]
+#[app(
+    name = "serve",
+    run = "run_serve_cmd",
+    safety = "t1",
+    about = "Expose the web AI sites as a local OpenAI-compatible endpoint (default 127.0.0.1:8792/v1): GET /v1/models, POST /v1/chat/completions (stream supported), serial queue + optional Bearer key. Safety T1."
+)]
+pub struct ServeCmd {
+    #[arg(about = "Port to listen on (0 means 8792)", default = 0)]
+    port: u16,
+    #[arg(about = "Bind host (empty means 127.0.0.1)", default = "")]
+    host: String,
+    #[arg(about = "CDP endpoint", default = "")]
+    cdp: String,
+    #[arg(about = "Optional Bearer API key (also reads LWEBAI_SERVE_API_KEY)", default = "")]
+    api_key: String,
+    #[arg(about = "Max queued requests (0 means 16)", default = 0)]
+    max_queue: u16,
+}
+
+#[cfg(feature = "server")]
+fn run_serve_cmd(app: &ServeCmd, ctx: &Context) -> Result<Value, AppError> {
+    let opts = crate::serve::Serve {
+        port: app.port,
+        host: app.host.clone(),
+        cdp: app.cdp.clone(),
+        api_key: app.api_key.clone(),
+        max_queue: app.max_queue,
+    };
+    crate::serve::run_serve(&opts, ctx)
+}
