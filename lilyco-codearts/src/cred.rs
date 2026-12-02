@@ -239,19 +239,33 @@ mod tests {
 
     #[test]
     fn json_accepts_codearts_session_shape() {
+        // 用相对未来的过期时间：写死日期会让测试在到期后必然失败（CI 2026-12-03 就是这样挂的）
+        let future = (crate::util::now_secs() + 3600).to_string();
         let v = serde_json::json!({
             "accessKey": "AK",
             "secretKey": "SK",
             "securitytoken": "STS",
-            "expires_at": "2026-12-01T00:00:00Z"
+            "expires_at": future
         });
         let c: Credential =
             serde_json::from_value(v.clone()).expect("应能解析 accessKey/secretKey/securitytoken");
         assert_eq!(c.access_key, "AK");
         assert_eq!(c.secret_key, "SK");
         assert_eq!(c.security_token.as_deref(), Some("STS"));
-        assert_eq!(c.expires_at.as_deref(), Some("2026-12-01T00:00:00Z"));
-        assert!(!c.expired());
+        assert_eq!(c.expires_at.as_deref(), Some(future.as_str()));
+        assert!(!c.expired(), "未来时间不应判定为过期");
+    }
+
+    #[test]
+    fn past_expiry_is_reported_as_expired() {
+        let v = serde_json::json!({
+            "accessKey": "AK",
+            "secretKey": "SK",
+            "securitytoken": "STS",
+            "expires_at": "2026-12-01T00:00:00Z"
+        });
+        let c: Credential = serde_json::from_value(v).expect("应能解析 ISO 过期时间");
+        assert!(c.expired(), "已经过去的时间必须判定为过期");
     }
 
     #[test]
