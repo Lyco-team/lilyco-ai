@@ -268,6 +268,60 @@ impl Client {
         let _ = self.call("Page.bringToFront", json!({}));
     }
 
+    /// 通过 CDP 把本地文件塞进页面的 `input[type=file]`（无需剪贴板/真实点击）。
+    /// 返回受影响的 input 数量。调用方负责先确保 input 存在（有的站点要点附件按钮
+    /// 才动态创建），并负责触发后续 change 事件/等待上传完成。
+    pub fn set_file_input_files(&mut self, selector: &str, files: &[std::path::PathBuf]) -> Result<usize, AppError> {
+        let doc = self.call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))?;
+        let root = doc
+            .pointer("/root/nodeId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AppError::Runtime("CDP DOM.getDocument 无 root nodeId".to_string()))?;
+        let paths: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let mut count = 0usize;
+        // 只处理第一个匹配的 input：多数站点只有一个上传控件，塞多个文件即可。
+        let found = self.call(
+            "DOM.querySelector",
+            json!({ "nodeId": root, "selector": selector }),
+        )?;
+        if let Some(node) = found.get("nodeId").and_then(Value::as_u64) {
+            self.call(
+                "DOM.setFileInputFiles",
+                json!({ "files": paths, "nodeId": node }),
+            )?;
+            count = 1;
+        }
+        Ok(count)
+    }
+
+    /// 在页面里创建一个隐藏的 `input[type=file]`（某些站点上传控件是点按钮后动态
+    /// 创建的，预先不存在；注入一个自有 input 再 setFileInputFiles 作为兜底）。
+    pub fn ensure_file_input(&mut self, id: &str, accept: &str, multiple: bool) -> Result<(), AppError> {
+        let js = format!(
+            r#"(() => {{
+              let el = document.getElementById({id:?});
+              if (!el) {{
+                el = document.createElement('input');
+                el.type = 'file';
+                el.id = {id:?};
+                el.style.display = 'none';
+                el.setAttribute('accept', {accept:?});
+                el.multiple = {multiple};
+                document.body.appendChild(el);
+              }}
+              return 'ok';
+            }})()"#,
+            id = id,
+            accept = accept,
+            multiple = multiple,
+        );
+        self.eval_js(&js)?;
+        Ok(())
+    }
+
     /// 导航到指定 URL（用于先注入 Cookies 再刷新进入目标站）
     pub fn navigate(&mut self, url: &str) -> Result<(), AppError> {
         self.call("Page.navigate", json!({ "url": url }))?;

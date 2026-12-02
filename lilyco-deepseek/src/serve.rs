@@ -57,6 +57,14 @@ struct Config {
     sessions: SessionStore,
 }
 
+/// 临时附件 RAII 守卫：请求结束（含提前返回/流式结束）时自动删除落盘的 data URI 图片。
+struct AttachmentGuard(Vec<std::path::PathBuf>);
+impl Drop for AttachmentGuard {
+    fn drop(&mut self) {
+        lilyco_webchat_core::attachments::cleanup(&self.0);
+    }
+}
+
 fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -323,6 +331,17 @@ async fn chat_completions(
     };
     let total_turns = turns.len();
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // 解析最后一条 user 消息里的 image_url / file 附件（data URI → 临时文件），
+    // 传给网页驱动上传；请求结束（含流式）后由 RAII 清理。
+    let attachments = match lilyco_webchat_core::attachments::extract(&messages) {
+        Ok(a) => a,
+        Err(e) => {
+            return api_error(StatusCode::BAD_REQUEST, e.to_string(), "invalid_request_error");
+        }
+    };
+    let attach_guard = AttachmentGuard(attachments.clone());
+    // 闭包要用附件列表，clone 一份 move 进去；guard 留在外层负责 drop 时清理
+    let files_for_task = attachments.clone();
 
     let queue_guard = match cfg.queue.enter() {
         Ok(g) => g,
@@ -348,12 +367,13 @@ async fn chat_completions(
             let _hold = queue_guard;
             let (tx, _rx) = std::sync::mpsc::channel();
             let ctx = Context::from_sender(tx);
-            let res = crate::ask_web(
+            let res = crate::ask_web_with_files(
                 &send_prompt,
                 deep_think,
                 bound_cid.as_deref(),
                 &cfg2.cdp,
                 cfg2.session_file.as_deref(),
+                &files_for_task,
                 &ctx,
                 &mut |_| {},
             )?;
@@ -401,6 +421,7 @@ async fn chat_completions(
     let cfg2 = cfg.clone();
     let fp = full_prompt.clone();
     let gate = cfg.queue.gate();
+    let files_for_stream = attachments.clone();
     let worker = tokio::spawn(async move {
         let _guard = queue_guard;
         let _permit = gate.acquire_owned().await.ok();
@@ -409,12 +430,13 @@ async fn chat_completions(
             let (ptx, _prx) = std::sync::mpsc::channel();
             let ctx = Context::from_sender(ptx);
             let mut diff = Diff::default();
-            let out = crate::ask_web(
+            let out = crate::ask_web_with_files(
                 &send_prompt,
                 deep_think,
                 bound_cid.as_deref(),
                 &cfg2.cdp,
                 cfg2.session_file.as_deref(),
+                &files_for_stream,
                 &ctx,
                 &mut |full| {
                     if let Some(d) = diff.next(full) {
