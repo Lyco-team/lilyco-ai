@@ -184,6 +184,11 @@ pub struct Ask {
         default = ""
     )]
     session_file: PathBuf,
+    #[arg(
+        about = "Attach local files (images/PDF/docs/code) to the prompt; repeatable, uploaded via the DeepSeek web composer before sending",
+        default = ""
+    )]
+    file: Vec<String>,
 }
 
 fn run_ask(app: &Ask, ctx: &Context) -> Result<Value, AppError> {
@@ -192,14 +197,21 @@ fn run_ask(app: &Ask, ctx: &Context) -> Result<Value, AppError> {
     if prompt.is_empty() {
         return Err(AppError::InvalidArg("prompt 不能为空".to_string()));
     }
+    let files: Vec<PathBuf> = app.file.iter().map(PathBuf::from).collect();
+    for f in &files {
+        if !f.exists() {
+            return Err(AppError::InvalidArg(format!("附件不存在: {}", f.display())));
+        }
+    }
     let cid = (!app.conversation_id.trim().is_empty()).then_some(app.conversation_id.trim());
     let sess = resolve_session_file(&app.session_file);
-    let out = ask_web(
+    let out = ask_web_with_files(
         prompt,
         app.deep_think,
         cid,
         &app.cdp,
         sess.as_deref(),
+        &files,
         ctx,
         &mut |_| {},
     )?;
@@ -223,13 +235,38 @@ pub fn resolve_session_file(explicit: &std::path::Path) -> Option<PathBuf> {
     def.exists().then_some(def)
 }
 
-/// 驱动 `chat.deepseek.com` 页面完成一次问答，支持无头 Cookies 注入与流式增量回调
+/// 驱动 `chat.deepseek.com` 页面完成一次问答，支持无头 Cookies 注入与流式增量回调。
+/// 无附件入口（保持既有调用点不变）。
 pub fn ask_web(
     prompt: &str,
     deep_think: bool,
     conversation_id: Option<&str>,
     explicit_cdp: &str,
     session_file: Option<&std::path::Path>,
+    ctx: &Context,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Value, AppError> {
+    ask_web_with_files(
+        prompt,
+        deep_think,
+        conversation_id,
+        explicit_cdp,
+        session_file,
+        &[],
+        ctx,
+        on_text,
+    )
+}
+
+/// 带附件的问答入口：`files` 是本地文件路径列表（图片/文档），会在写文本前
+/// 经 CDP 塞进 DeepSeek 页面的 `input[type=file]` 并等待上传完成。
+pub fn ask_web_with_files(
+    prompt: &str,
+    deep_think: bool,
+    conversation_id: Option<&str>,
+    explicit_cdp: &str,
+    session_file: Option<&std::path::Path>,
+    files: &[std::path::PathBuf],
     ctx: &Context,
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Value, AppError> {
@@ -254,6 +291,7 @@ pub fn ask_web(
             prompt,
             deep_think,
             session_file,
+            files,
             ctx,
             on_text,
         );
@@ -451,6 +489,7 @@ fn run_deepseek_tab(
     prompt: &str,
     deep_think: bool,
     session_file: Option<&std::path::Path>,
+    files: &[std::path::PathBuf],
     ctx: &Context,
     on_text: &mut dyn FnMut(&str),
 ) -> Result<(Option<String>, String, String), AppError> {
@@ -516,6 +555,51 @@ fn run_deepseek_tab(
         ));
     }
     client.inject_control_badge("正在与 DeepSeek 对话");
+
+    // 上传附件：DeepSeek 页面的 input[type=file] 常驻（accept 白名单覆盖图片/PDF/
+    // Office/代码等）。CDP setFileInputFiles 直接塞文件，再触发 change 让 React
+    // 完成上传，等待文件名出现在页面里才算就绪。
+    if !files.is_empty() {
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect();
+        ctx.log(
+            LogLevel::Info,
+            format!("上传 {} 个附件：{}", files.len(), names.join("、")),
+        );
+        let n = client.set_file_input_files("input[type=file]", files)?;
+        if n == 0 {
+            return Err(AppError::Runtime(
+                "DeepSeek 页面找不到文件上传控件（input[type=file]）".to_string(),
+            ));
+        }
+        // 触发 change：setFileInputFiles 会派发 input/change，但有的 React 版本需要手动补发
+        let _ = client.eval_js(
+            "(() => { const el=document.querySelector('input[type=file]'); if(el){ el.dispatchEvent(new Event('change',{bubbles:true})); } return 'ok'; })()",
+        );
+        // 等上传完成：文件名出现在页面文本里（DeepSeek 会把附件名作为 chip 显示）
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut uploaded = false;
+        while Instant::now() < deadline {
+            let body = client
+                .eval_js("document.body.innerText || ''")
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if names.iter().any(|n| !n.is_empty() && body.contains(n)) {
+                uploaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !uploaded {
+            ctx.log(
+                LogLevel::Warn,
+                "附件上传等待超时（未看到文件名 chip），仍继续发送文本".to_string(),
+            );
+        }
+    }
 
     if deep_think {
         // 如果页面上有「深度思考 / DeepThink」开关且未激活，点一下开启

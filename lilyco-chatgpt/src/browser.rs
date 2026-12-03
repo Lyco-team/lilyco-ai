@@ -567,6 +567,80 @@ impl Client {
         }
     }
 
+    /// 通过浏览器真实「文件选择器」流程上传附件：开启拦截 → 点击上传控件的
+    /// `<input type=file>` → 捕获 `Page.fileChooserOpened`（拿到 backendNodeId）
+    /// → `DOM.setFileInputFiles`（backendNodeId）。这条路径走与真人选文件一致的
+    /// 事件序列，ChatGPT 的 React onChange 会正常触发（此前直接 setFileInputFiles
+    /// 到受控 input 的 nodeId 无效，files.length 恒 0）。
+    /// 返回成功上传的文件数。
+    pub(crate) fn upload_via_file_chooser(
+        &mut self,
+        input_selector: &str,
+        files: &[std::path::PathBuf],
+    ) -> Result<usize, AppError> {
+        let _ = self.call("Page.enable", json!({}));
+        self.call(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+        )?;
+        // 点 input 打开文件选择器（拦截后不会真的弹系统对话框）
+        let click = format!(
+            "(() => {{ const el=document.querySelector({sel:?}); if(!el) return false; el.click(); return true; }})()",
+            sel = input_selector,
+        );
+        let clicked = self.eval_js(&click)?;
+        if !clicked.as_bool().unwrap_or(false) {
+            return Err(AppError::Runtime(format!(
+                "找不到上传控件 {input_selector}"
+            )));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut backend: Option<u64> = None;
+        loop {
+            if Instant::now() > deadline {
+                return Err(AppError::Runtime(
+                    "点上传控件后 10 秒内没收到 Page.fileChooserOpened（页面可能不是真实文件输入流程）".to_string(),
+                ));
+            }
+            let msg = self
+                .ws
+                .read()
+                .map_err(|e| AppError::Runtime(format!("CDP 读包失败: {e}")))?;
+            let text = match msg {
+                Message::Text(t) => t.as_str().to_string(),
+                Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                _ => continue,
+            };
+            let v: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v.get("method").and_then(Value::as_str) == Some("Page.fileChooserOpened") {
+                backend = v
+                    .pointer("/params/backendNodeId")
+                    .and_then(Value::as_u64);
+                break;
+            }
+        }
+        let backend = backend.ok_or_else(|| {
+            AppError::Runtime("fileChooserOpened 里没有 backendNodeId".to_string())
+        })?;
+        let paths: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        self.call(
+            "DOM.setFileInputFiles",
+            json!({ "backendNodeId": backend, "files": paths }),
+        )?;
+        let _ = self.call(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": false }),
+        );
+        Ok(files.len())
+    }
+
     /// 往当前聚焦的可编辑元素里插入文本。
     /// 走 CDP 的 Input 域而不是改 DOM —— 只有走 input 事件 React 的 state 才会跟着变，
     /// 发送按钮也才会从 disabled 变回可点。
@@ -616,6 +690,73 @@ impl Client {
             return Err(AppError::Runtime(format!("页面求值出错: {msg}")));
         }
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// 把当前标签页切到前台：Chrome 会强节流后台标签页的 JS（Runtime.evaluate
+    /// 卡住 → 25s socket timeout「Resource temporarily unavailable」），驱动前必须前台化。
+    pub(crate) fn bring_to_front(&mut self) {
+        let _ = self.call("Page.bringToFront", json!({}));
+    }
+
+    /// 通过 CDP 把本地文件塞进页面的 `input[type=file]`（无需剪贴板/真实点击）。
+    /// 返回命中的 input 数量；调用方负责触发 change 与等待上传完成。
+    pub(crate) fn set_file_input_files(
+        &mut self,
+        selector: &str,
+        files: &[std::path::PathBuf],
+    ) -> Result<usize, AppError> {
+        // depth=0 只要 root nodeId（DOM.querySelector 会自行往下找），
+        // depth=-1+pierce 会返回 500KB+ 全树，tungstenite 读大帧时偶发 25s 超时。
+        let doc = self.call("DOM.getDocument", json!({ "depth": 0 }))?;
+        let root = doc
+            .pointer("/root/nodeId")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AppError::Runtime("CDP DOM.getDocument 无 root nodeId".to_string()))?;
+        let paths: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let found = self.call(
+            "DOM.querySelector",
+            json!({ "nodeId": root, "selector": selector }),
+        )?;
+        if let Some(node) = found.get("nodeId").and_then(Value::as_u64) {
+            self.call(
+                "DOM.setFileInputFiles",
+                json!({ "files": paths, "nodeId": node }),
+            )?;
+            return Ok(1);
+        }
+        Ok(0)
+    }
+
+    /// 在页面里创建一个隐藏的 `input[type=file]`（上传控件动态创建的站点兜底）。
+    pub(crate) fn ensure_file_input(
+        &mut self,
+        id: &str,
+        accept: &str,
+        multiple: bool,
+    ) -> Result<(), AppError> {
+        let js = format!(
+            r#"(() => {{
+              let el = document.getElementById({id:?});
+              if (!el) {{
+                el = document.createElement('input');
+                el.type = 'file';
+                el.id = {id:?};
+                el.style.display = 'none';
+                el.setAttribute('accept', {accept:?});
+                el.multiple = {multiple};
+                document.body.appendChild(el);
+              }}
+              return 'ok';
+            }})()"#,
+            id = id,
+            accept = accept,
+            multiple = multiple,
+        );
+        self.eval_js(&js)?;
+        Ok(())
     }
 
     /// 把一组 cookie 注入当前页面所属的浏览器上下文。

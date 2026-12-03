@@ -833,6 +833,8 @@ enum Job {
         web_model: Option<String>,
         /// 可选切换网页推理强度（`instant` / `medium` / `high`）
         effort: Option<String>,
+        /// 本轮上传的附件（image_url data URI / input_file 落盘后的本地路径）
+        files: Vec<std::path::PathBuf>,
     },
     Codex {
         input: Value,
@@ -1009,6 +1011,23 @@ fn worker_ctx(tag: &str) -> Context {
 /// 真正干活：ureq / CDP 都是同步的，所以整个 job 在 spawn_blocking 里跑
 fn run_job(cfg: &Config, job: &Job, sink: &mut dyn FnMut(&str)) -> Result<Reply, AppError> {
     let mut diff = Diff::default();
+    let cleanup_files: Vec<std::path::PathBuf> = match job {
+        Job::Chat { files, .. } => files.clone(),
+        _ => Vec::new(),
+    };
+    let result = run_job_inner(cfg, job, sink, &mut diff);
+    // 任务执行完（成功或失败）再删临时附件——Job 是异步排队执行的，
+    // 不能在 handler 里提前删，否则 worker 拿到的文件路径已失效。
+    lilyco_webchat_core::attachments::cleanup(&cleanup_files);
+    result
+}
+
+fn run_job_inner(
+    cfg: &Config,
+    job: &Job,
+    sink: &mut dyn FnMut(&str),
+    diff: &mut Diff,
+) -> Result<Reply, AppError> {
     let (value, chat_prompt_for_usage) = match job {
         Job::Chat {
             full_prompt,
@@ -1019,6 +1038,7 @@ fn run_job(cfg: &Config, job: &Job, sink: &mut dyn FnMut(&str)) -> Result<Reply,
             bound_branch_len,
             web_model,
             effort,
+            files,
         } => {
             let ctx = worker_ctx("chat");
             let mut on = |text: &str, _done: bool| {
@@ -1027,7 +1047,7 @@ fn run_job(cfg: &Config, job: &Job, sink: &mut dyn FnMut(&str)) -> Result<Reply,
                 }
             };
             let res = match (bound_conversation_id.as_deref(), delta_prompt.as_deref()) {
-                (Some(cid), Some(delta)) if !delta.trim().is_empty() => {
+                (Some(cid), Some(delta)) if !delta.trim().is_empty() && files.is_empty() => {
                     let cont_opts = chat::ChatOptions {
                         conversation_id: Some(cid),
                         known_branch_len: *bound_branch_len,
@@ -1054,8 +1074,8 @@ fn run_job(cfg: &Config, job: &Job, sink: &mut dyn FnMut(&str)) -> Result<Reply,
                                 effort: effort.as_deref(),
                                 ..Default::default()
                             };
-                            chat::ask_with_options_streaming(
-                                fresh_opts, &capped, &cfg.cdp, &ctx, &mut on,
+                            chat::ask_with_options_streaming_files(
+                                fresh_opts, &capped, &cfg.cdp, files, &ctx, &mut on,
                             )
                         }
                     }
@@ -1067,8 +1087,8 @@ fn run_job(cfg: &Config, job: &Job, sink: &mut dyn FnMut(&str)) -> Result<Reply,
                         effort: effort.as_deref(),
                         ..Default::default()
                     };
-                    chat::ask_with_options_streaming(
-                        fresh_opts, &capped, &cfg.cdp, &ctx, &mut on,
+                    chat::ask_with_options_streaming_files(
+                        fresh_opts, &capped, &cfg.cdp, files, &ctx, &mut on,
                     )
                 }
             }?;
@@ -1381,6 +1401,16 @@ async fn chat_completions(
                     "invalid_request_error",
                 );
             }
+            // 解析最后一条 user 消息里的 image_url / input_file 附件（data URI → 临时文件）。
+            // 临时文件的清理在 run_job 执行完任务后进行（Job 排队异步执行，
+            // 不能在 handler 里提前删）；附件轮次强制新开会话（不带 delta 续接），
+            // 因为网页上传控件只在发送时出现，增量续接会把附件文本化。
+            let files = match lilyco_webchat_core::attachments::extract(&messages) {
+                Ok(a) => a,
+                Err(e) => {
+                    return api_error(StatusCode::BAD_REQUEST, e.to_string(), "invalid_request_error");
+                }
+            };
             let (_sys, turns) = split_chat_messages(&messages);
             let last_user = turns
                 .iter()
@@ -1400,6 +1430,7 @@ async fn chat_completions(
                     bound_branch_len: None,
                     web_model,
                     effort,
+                    files: Vec::new(),
                 }
             } else {
                 let anchor = session_anchor(&turns);
@@ -1420,6 +1451,7 @@ async fn chat_completions(
                     bound_branch_len,
                     web_model,
                     effort,
+                    files,
                 }
             }
         }
