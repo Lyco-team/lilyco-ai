@@ -399,6 +399,32 @@ fn conversation_id_from_path(path: &str) -> Option<String> {
     }
 }
 
+/// 等待附件上传完成：文件名出现在页面文本里（ChatGPT 会把已上传文件渲染成 chip）
+/// 实测 ChatGPT 网页的 file input 是 React 受控隐藏控件，CDP setFileInputFiles
+/// 与 DataTransfer drop 都不被消费（files.length 恒 0、无 chip）——这里短等待后
+/// 明确报错，不空耗 45 秒，也不假装上传成功。
+fn wait_for_attachment_chips(client: &mut Client, names: &[String]) -> Result<(), AppError> {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let wanted: Vec<&str> = names.iter().map(|s| s.as_str()).filter(|s| !s.is_empty()).collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    while Instant::now() < deadline {
+        let body = client
+            .eval_js("document.body.innerText || ''")
+            .unwrap_or(Value::Null);
+        let text = body.as_str().unwrap_or("");
+        if wanted.iter().all(|n| text.contains(n)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(AppError::Runtime(format!(
+        "ChatGPT 网页的附件上传无法由 CDP 自动完成（受控 input 拒绝 setFileInputFiles，拖放也不被消费）：未看到附件 chip（期望 {}）。请手动在网页上传，或改用 ldeepseek 的 --file（其上传控件可被 CDP 驱动）",
+        wanted.join("、")
+    )))
+}
+
 fn wait_for_composer(client: &mut Client) -> Result<(), AppError> {
     let deadline = Instant::now() + COMPOSER_TIMEOUT;
     let mut last = String::from("标签页还没开始加载");
@@ -938,6 +964,7 @@ fn ask_at(
     cdp: &str,
     opts: ChatOptions<'_>,
     prompt: &str,
+    files: &[std::path::PathBuf],
     ctx: &Context,
     on: OnText<'_>,
 ) -> Result<Value, Attempt> {
@@ -951,7 +978,7 @@ fn ask_at(
             error,
             sent: false,
         })?;
-    let outcome = run_in_tab(&ws_url, opts, prompt, ctx, on);
+    let outcome = run_in_tab(&ws_url, opts, prompt, files, ctx, on);
     // 专用页是常驻的，任何情况下都不关闭：关掉它下次又要重新加载，等于退回竞态。
     match outcome {
         Ok(done) => {
@@ -1004,11 +1031,37 @@ fn run_in_tab(
     ws_url: &str,
     opts: ChatOptions<'_>,
     prompt: &str,
+    files: &[std::path::PathBuf],
     ctx: &Context,
     on: OnText<'_>,
-) -> Result<Done, (bool, AppError)> {
-    let mut client = Client::connect(ws_url).map_err(|e| (false, e))?;
+) -> Result<Done, (bool, AppError)> {    let mut client = Client::connect(ws_url).map_err(|e| (false, e))?;
+    // 后台标签页会被 Chrome 强节流 JS，Runtime.evaluate 卡住 → 25s socket timeout。
+    // 驱动前先把专用页切到前台（lchatgpt 专用页归我们控制，前台化不影响用户自开页）。
+    client.bring_to_front();
     wait_for_composer(&mut client).map_err(|e| (false, e))?;
+    // 上传附件：走浏览器真实文件选择器流程（拦截 fileChooserOpened）而不是直接
+    // 给受控 input 塞文件——后者实测 files.length 恒 0，React onChange 不触发。
+    if !files.is_empty() {
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+            .collect();
+        ctx.log(
+            LogLevel::Info,
+            format!("上传 {} 个附件：{}", files.len(), names.join("、")),
+        );
+        // 按文件类型选原生 input：图片走「附加照片或视频」，其它走「附加文件」。
+        // 这俩是 ChatGPT composer 的真实 file input（class=hidden，必须用 click 触发）。
+        let all_image = files.iter().all(|p| {
+            let b = std::fs::read(p).unwrap_or_default();
+            !lilyco_webchat_core::util::sniff_image_mime(&b).0.is_empty()
+        });
+        let selector = if all_image { "#_r_11_" } else { "#_r_u_" };
+        client
+            .upload_via_file_chooser(selector, files)
+            .map_err(|e| (false, e))?;
+        wait_for_attachment_chips(&mut client, &names).map_err(|e| (false, e))?;
+    }
     // 走到这里说明这个浏览器已经登录了 chatgpt.com，后面的失败直接报出来，
     // 不要再回退去试别的未登录端口白等 45 秒。
     // 切换模型/推理强度也在发消息之前完成，失败不会花掉额度。
@@ -1086,7 +1139,18 @@ pub fn ask_with_options(
     opts: ChatOptions<'_>,
     ctx: &Context,
 ) -> Result<Value, AppError> {
-    ask_with_options_streaming(opts, prompt, cdp, ctx, &mut |_, _| {})
+    ask_with_options_files(prompt, cdp, opts, &[], ctx)
+}
+
+/// 带附件的 chat 入口：`files` 是本地文件（图片/PDF/文档），发送前经 CDP 上传到网页。
+pub fn ask_with_options_files(
+    prompt: &str,
+    cdp: &str,
+    opts: ChatOptions<'_>,
+    files: &[std::path::PathBuf],
+    ctx: &Context,
+) -> Result<Value, AppError> {
+    ask_with_options_streaming_files(opts, prompt, cdp, files, ctx, &mut |_, _| {})
 }
 
 /// 完整可控的 chat 路径：支持续接会话、指定网页模型、指定推理强度与流式回调。
@@ -1097,13 +1161,25 @@ pub fn ask_with_options_streaming(
     ctx: &Context,
     on: OnText<'_>,
 ) -> Result<Value, AppError> {
+    ask_with_options_streaming_files(opts, prompt, cdp, &[], ctx, on)
+}
+
+/// 带附件的完整 chat 路径。
+pub fn ask_with_options_streaming_files(
+    opts: ChatOptions<'_>,
+    prompt: &str,
+    cdp: &str,
+    files: &[std::path::PathBuf],
+    ctx: &Context,
+    on: OnText<'_>,
+) -> Result<Value, AppError> {
     // 提前校验强度参数：拼错了不用开浏览器就报错
     if let Some(e) = opts.effort {
         parse_chat_effort(e)?;
     }
     let mut tried: Vec<String> = Vec::new();
     for endpoint in browser::candidate_endpoints(cdp) {
-        match ask_at(&endpoint, opts, prompt, ctx, &mut *on) {
+        match ask_at(&endpoint, opts, prompt, files, ctx, &mut *on) {
             Ok(v) => return Ok(v),
             Err(attempt) => {
                 if attempt.sent {

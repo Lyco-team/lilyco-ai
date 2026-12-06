@@ -75,6 +75,11 @@ pub struct Ask {
         default = false
     )]
     inline_images: bool,
+    #[arg(
+        about = "Attach local files (images/PDF/docs) to the prompt; repeatable, uploaded via the ChatGPT web composer before sending (chat quota only)",
+        default = ""
+    )]
+    file: Vec<String>,
 }
 
 /// SSE 里的一次增量。只认我们需要的几种事件，其余静默跳过。
@@ -137,12 +142,23 @@ fn run_ask(app: &Ask, ctx: &Context) -> Result<Value, AppError> {
     if !app.allow_codex {
         let model = (!app.model.trim().is_empty()).then_some(app.model.trim());
         let effort = (!app.effort.trim().is_empty()).then_some(app.effort.trim());
+        let files: Vec<std::path::PathBuf> = app
+            .file
+            .iter()
+            .filter(|f| !f.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        for f in &files {
+            if !f.exists() {
+                return Err(AppError::InvalidArg(format!("附件不存在: {}", f.display())));
+            }
+        }
         let opts = chat::ChatOptions {
             model,
             effort,
             ..Default::default()
         };
-        let mut result = chat::ask_with_options(&prompt, app.cdp.trim(), opts, ctx)?;
+        let mut result = chat::ask_with_options_files(&prompt, app.cdp.trim(), opts, &files, ctx)?;
         fetch_images(app, ctx, &mut result);
         print_answer(ctx, &result);
         ctx.tick(1, Some(1), "");
@@ -470,6 +486,7 @@ mod tests {
             instructions: String::new(),
             save_images: std::path::PathBuf::new(),
             inline_images: false,
+            file: Vec::new(),
         }
     }
 

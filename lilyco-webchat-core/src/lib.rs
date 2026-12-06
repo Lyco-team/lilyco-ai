@@ -9,8 +9,10 @@
 //! - [`guard`]：`Semaphore(1)` 串行门闩 + RAII 排队计数、常量时间 Bearer 鉴权、滑动 1 小时限流；
 //! - [`session`]：多轮 `messages[]` 转录、会话锚点绑定与增量续聊、超长历史折叠、
 //!   CJK/ASCII token 估算、生图意图识别与 UTF-8 安全 `Diff` 增量器；
+//! - [`attachments`]：OpenAI `image_url` 附件的 base64 解码与临时文件落盘；
 //! - [`util`]：标准 base64 编码、图片魔数 MIME 嗅探、字符边界安全截断。
 
+pub mod attachments;
 pub mod cdp;
 pub mod guard;
 pub mod session;
